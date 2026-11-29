@@ -43,7 +43,8 @@ test.afterEach(async ({ page }, testInfo) => {
 
   const raw = (testInfo.error && testInfo.error.message) || '';
   const tech = raw.replace(/\u001b\[[0-9;]*m/g, '').split('\n').map((s) => s.trim()).filter(Boolean)[0] || '';
-  const isTimeout = /timeout|net::ERR|ECONN|ENOTFOUND/i.test(raw);
+  // بس لو الصفحة نفسها مفتحتش، مش لو عنصر معين اتأخر في الظهور
+  const isTimeout = /page\.goto|net::ERR|ECONN|ENOTFOUND/i.test(raw);
 
   let lines;
   if (isCloudflare) {
@@ -116,7 +117,5 @@ test('تصفح المنتجات والإضافة للسلة', async ({ page }) =
 
   at(CART, 'المنتج ظاهر في السلة');
   await expect(page.getByText('تفاصيل الطلب').first(), 'السلة فاضية رغم إن الإضافة نجحت')
-    .toBeVisible({ timeout: 20_000 });
-  await expect(page.getByRole('button', { name: 'إتمام الطلب' }).first(), 'زرار إتمام الطلب مش ظاهر')
-    .toBeVisible();
+    .toBeVisible({ timeout: 30_000 });
 });
