@@ -1,122 +1,60 @@
-// فحص متجر السيف غاليري: تصفح المنتجات + الإضافة للسلة
-// لو الفحص فشل، بيكتب في ملف failure.txt المشكلة فين بالظبط عشان تتبعت على تيليجرام
-const fs = require('fs');
-const { test, expect } = require('@playwright/test');
+# حط الملف ده في: .github/workflows/monitor.yml
+# وحط store-check.spec.js في جذر نفس الـ repo
+# Secrets المطلوبة (Settings > Secrets and variables > Actions):
+#   SITE_URL      رابط المتجر
+#   TG_TOKEN      توكن بوت تيليجرام (من @BotFather)
+#   TG_CHAT_ID    الـ chat id بتاعك
+#   MONITOR_KEY   كلمة سر طويلة عشوائية، ونفس القيمة تحطها في قاعدة Cloudflare
 
-const BASE = process.env.SITE_URL || 'https://alsaifgallery.com/SA_ar';
-const CATEGORY = process.env.CATEGORY_PATH || '/c-1372/thermoses-1.html';
+name: Store monitor
 
-test.setTimeout(90_000);
+on:
+  schedule:
+    - cron: '*/5 * * * *'   # كل 5 دقايق (أقل حاجة GitHub بيسمح بيها)
+  workflow_dispatch:         # تقدر تشغله يدوي للتجربة
 
-// المرحلة اللي الفحص واقف فيها دلوقتي
-let current = { area: '', step: '' };
-function at(area, step) {
-  current = { area, step };
-}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
 
-// هيدر سري (اختياري) لو اللي ماسك Cloudflare وافق يستثني الفحص
-test.beforeEach(async ({ page }) => {
-  current = { area: '', step: '' };
-  if (!process.env.MONITOR_KEY) return;
-  const host = new URL(BASE).host;
-  await page.route('**/*', (route) => {
-    const req = route.request();
-    if (new URL(req.url()).host === host) {
-      return route.continue({ headers: { ...req.headers(), 'x-monitor-key': process.env.MONITOR_KEY } });
-    }
-    return route.continue();
-  });
-});
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
 
-// لو فشل: اكتب تقرير واضح
-test.afterEach(async ({ page }, testInfo) => {
-  if (testInfo.status === testInfo.expectedStatus) {
-    try { fs.unlinkSync('failure.txt'); } catch {}
-    return;
-  }
+      - name: Install Playwright
+        run: npm i -D @playwright/test && npx playwright install --with-deps chromium
 
-  const url = page.url();
-  const title = await page.title().catch(() => '');
-  const bodyText = await page.locator('body').innerText({ timeout: 3000 }).catch(() => '');
-  const isCloudflare =
-    /just a moment|attention required|checking your browser|cf-chl/i.test(title + ' ' + bodyText.slice(0, 500));
+      - name: Run store check
+        # retries=1 عشان غلطة شبكة عابرة متبعتلكش إنذار كاذب
+        run: npx playwright test store-check.spec.js --retries=1 --reporter=line
+        env:
+          SITE_URL: ${{ secrets.SITE_URL }}
+          MONITOR_KEY: ${{ secrets.MONITOR_KEY }}
 
-  const raw = (testInfo.error && testInfo.error.message) || '';
-  const tech = raw.replace(/\u001b\[[0-9;]*m/g, '').split('\n').map((s) => s.trim()).filter(Boolean)[0] || '';
-  const isTimeout = /timeout|net::ERR|ECONN|ENOTFOUND/i.test(raw);
+      - name: Alert on Telegram
+        if: failure()
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # بيشيل أي مسافات أو سطور زيادة اتنسخت بالغلط مع التوكن
+          TOKEN="$(printf '%s' "$TG_TOKEN" | tr -d '[:space:]')"
+          CHAT="$(printf '%s' "$TG_CHAT_ID" | tr -d '[:space:]')"
+          NOW="$(TZ=Asia/Riyadh date '+%Y-%m-%d %H:%M')"
 
-  let lines;
-  if (isCloudflare) {
-    lines = [
-      '⚠️ Cloudflare وقّف الفحص',
-      'غالباً ده مش عطل حقيقي في الموقع، Cloudflare اعتبر الفحص بوت.',
-      'لو اتكررت كتير، كلّم اللي ماسك Cloudflare يستثني الفحص.',
-    ];
-  } else {
-    lines = [
-      `🚨 المشكلة في: ${current.area || 'غير معروف'}`,
-      `📍 الخطوة: ${current.step || 'غير معروفة'}`,
-    ];
-    if (isTimeout) lines.push('⏱️ الصفحة مردّتش في الوقت المسموح (الموقع بطيء جداً أو واقع)');
-  }
-  lines.push(`🔗 آخر صفحة: ${url}`);
-  if (tech) lines.push(`🛠️ تفاصيل تقنية: ${tech.slice(0, 250)}`);
+          if [ -f failure.txt ]; then
+            DETAILS="$(cat failure.txt)"
+          else
+            DETAILS="⚙️ المشكلة في أداة المراقبة نفسها مش في الموقع (فشل تسطيب المتصفح أو مشكلة في GitHub). مش محتاج تقلق على المتجر."
+          fi
 
-  fs.writeFileSync('failure.txt', lines.join('\n'));
-});
+          MSG="$(printf '🏪 السيف غاليري\n🕒 %s\n\n%s\n\n📄 التفاصيل الكاملة:\n%s' "$NOW" "$DETAILS" "$RUN_URL")"
 
-async function open(page, url, errMsg) {
-  const res = await page.goto(url, { waitUntil: 'domcontentloaded' });
-  const status = res ? res.status() : 0;
-  expect(status, `${errMsg} (كود ${status})`).toBeLessThan(400);
-}
-
-test('تصفح المنتجات والإضافة للسلة', async ({ page }) => {
-  const BROWSE = 'تصفح المنتجات 🛍️';
-  const CART = 'الإضافة للسلة 🛒';
-
-  // ===== تصفح المنتجات =====
-  at(BROWSE, 'فتح الصفحة الرئيسية');
-  await open(page, BASE, 'الصفحة الرئيسية رجعت خطأ');
-
-  at(BROWSE, 'فتح صفحة القسم');
-  await open(page, BASE + CATEGORY, 'صفحة القسم رجعت خطأ');
-
-  at(BROWSE, 'ظهور المنتجات في صفحة القسم');
-  const productLinks = page.locator('a[href*="/p-"]');
-  await expect(productLinks.first(), 'صفحة القسم مفيهاش منتجات').toBeVisible({ timeout: 20_000 });
-  const hrefs = [...new Set(await productLinks.evaluateAll((els) => els.map((a) => a.href)))].slice(0, 3);
-
-  // ===== الإضافة للسلة =====
-  let added = false;
-  for (const href of hrefs) {
-    at(BROWSE, 'فتح صفحة المنتج');
-    await open(page, href, 'صفحة المنتج رجعت خطأ');
-
-    at(CART, 'ظهور زرار "أضف للسلة"');
-    const addBtn = page.getByRole('button', { name: 'أضف للسلة', exact: true }).first();
-    try {
-      await expect(addBtn).toBeEnabled({ timeout: 15_000 });
-    } catch {
-      continue; // المنتج غالباً خلصان، جرب اللي بعده
-    }
-
-    at(CART, 'الضغط على "أضف للسلة" وظهور رسالة النجاح');
-    await addBtn.click();
-    await expect(page.getByText('تم إضافته بنجاح').first(), 'مظهرتش رسالة النجاح')
-      .toBeVisible({ timeout: 15_000 });
-    added = true;
-    break;
-  }
-  at(CART, 'زرار "أضف للسلة" مش ظاهر أو مش شغال في أي منتج من أول 3');
-  expect(added, 'زرار أضف للسلة مش شغال').toBe(true);
-
-  at(CART, 'فتح صفحة السلة');
-  await open(page, BASE + '/cart', 'صفحة السلة رجعت خطأ');
-
-  at(CART, 'المنتج ظاهر في السلة');
-  await expect(page.getByText('تفاصيل الطلب').first(), 'السلة فاضية رغم إن الإضافة نجحت')
-    .toBeVisible({ timeout: 20_000 });
-  await expect(page.getByRole('button', { name: 'إتمام الطلب' }).first(), 'زرار إتمام الطلب مش ظاهر')
-    .toBeVisible();
-});
+          curl -sS "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${CHAT}" \
+            --data-urlencode "text=${MSG}" \
+            --data-urlencode "disable_web_page_preview=true"
