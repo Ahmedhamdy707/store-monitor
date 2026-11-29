@@ -1,10 +1,14 @@
 # حط الملف ده في: .github/workflows/monitor.yml
 # وحط store-check.spec.js في جذر نفس الـ repo
 # Secrets المطلوبة (Settings > Secrets and variables > Actions):
-#   SITE_URL      رابط المتجر
 #   TG_TOKEN      توكن بوت تيليجرام (من @BotFather)
 #   TG_CHAT_ID    الـ chat id بتاعك
-#   MONITOR_KEY   كلمة سر طويلة عشوائية، ونفس القيمة تحطها في قاعدة Cloudflare
+# اختياري:
+#   SITE_URL      لو عايز تغير لينك الموقع (للتجربة بس)
+#   MONITOR_KEY   لو اللي ماسك Cloudflare وافق يستثني الفحص بهيدر سري
+#
+# الفكرة: رسالة واحدة لما العطل يبدأ، ورسالة واحدة لما الموقع يرجع.
+# حالة الموقع (شغال/واقع) بتتحفظ بين كل تشغيل والتاني.
 
 name: Store monitor
 
@@ -12,6 +16,11 @@ on:
   schedule:
     - cron: '*/5 * * * *'   # كل 5 دقايق (أقل حاجة GitHub بيسمح بيها)
   workflow_dispatch:         # تقدر تشغله يدوي للتجربة
+
+# متشغلش فحصين في نفس الوقت عشان الحالة متتلخبطش
+concurrency:
+  group: store-monitor
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -27,34 +36,74 @@ jobs:
       - name: Install Playwright
         run: npm i -D @playwright/test && npx playwright install --with-deps chromium
 
+      - name: Restore last status
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: store-state-${{ github.run_id }}
+          restore-keys: store-state-
+
       - name: Run store check
+        id: check
+        continue-on-error: true
         # retries=1 عشان غلطة شبكة عابرة متبعتلكش إنذار كاذب
         run: npx playwright test store-check.spec.js --retries=1 --reporter=line
         env:
           SITE_URL: ${{ secrets.SITE_URL }}
           MONITOR_KEY: ${{ secrets.MONITOR_KEY }}
 
-      - name: Alert on Telegram
-        if: failure()
+      - name: Notify on Telegram (only when status changes)
+        if: always() && steps.check.outcome != 'skipped'
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          CHECK_OUTCOME: ${{ steps.check.outcome }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          # بيشيل أي مسافات أو سطور زيادة اتنسخت بالغلط مع التوكن
           TOKEN="$(printf '%s' "$TG_TOKEN" | tr -d '[:space:]')"
           CHAT="$(printf '%s' "$TG_CHAT_ID" | tr -d '[:space:]')"
           NOW="$(TZ=Asia/Riyadh date '+%Y-%m-%d %H:%M')"
 
-          if [ -f failure.txt ]; then
-            DETAILS="$(cat failure.txt)"
+          mkdir -p state
+          PREV="$(cat state/status 2>/dev/null || echo up)"
+          SINCE="$(cat state/since 2>/dev/null || date +%s)"
+          SINCE_TXT="$(cat state/since_txt 2>/dev/null || echo '')"
+          echo "الحالة السابقة: $PREV | نتيجة الفحص: $CHECK_OUTCOME"
+
+          send() {
+            curl -sS -f "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${CHAT}" \
+              --data-urlencode "text=$1" \
+              --data-urlencode "disable_web_page_preview=true"
+          }
+
+          if [ "$CHECK_OUTCOME" = "failure" ]; then
+            if [ "$PREV" = "down" ]; then
+              echo "لسه واقع، بعتنا التنبيه قبل كده، مش هنبعت تاني."
+              exit 0
+            fi
+            if [ -f failure.txt ]; then DETAILS="$(cat failure.txt)"; else DETAILS="🚨 الفحص فشل (مفيش تفاصيل)"; fi
+            MSG="$(printf '🔴 عطل جديد - السيف غاليري\n🕒 %s\n\n%s\n\nمش هبعتلك تاني لحد ما الموقع يرجع يشتغل.\n\n📄 التفاصيل الكاملة:\n%s' "$NOW" "$DETAILS" "$RUN_URL")"
+            # بنغير الحالة بس لو الرسالة وصلت فعلاً
+            send "$MSG" && { echo down > state/status; date +%s > state/since; echo "$NOW" > state/since_txt; }
           else
-            DETAILS="⚙️ المشكلة في أداة المراقبة نفسها مش في الموقع (فشل تسطيب المتصفح أو مشكلة في GitHub). مش محتاج تقلق على المتجر."
+            if [ "$PREV" = "down" ]; then
+              MINS=$(( ( $(date +%s) - SINCE ) / 60 ))
+              MSG="$(printf '✅ الموقع رجع يشتغل - السيف غاليري\n🕒 %s\n\nتصفح المنتجات والإضافة للسلة شغالين تمام.\n⏳ مدة العطل: حوالي %s دقيقة (من %s)' "$NOW" "$MINS" "$SINCE_TXT")"
+              send "$MSG" && { echo up > state/status; rm -f state/since state/since_txt; }
+            else
+              echo up > state/status
+              echo "كله تمام."
+            fi
           fi
 
-          MSG="$(printf '🏪 السيف غاليري\n🕒 %s\n\n%s\n\n📄 التفاصيل الكاملة:\n%s' "$NOW" "$DETAILS" "$RUN_URL")"
+      - name: Prepare status folder
+        if: always()
+        run: mkdir -p state
 
-          curl -sS "https://api.telegram.org/bot${TOKEN}/sendMessage" \
-            --data-urlencode "chat_id=${CHAT}" \
-            --data-urlencode "text=${MSG}" \
-            --data-urlencode "disable_web_page_preview=true"
+      - name: Save status
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: store-state-${{ github.run_id }}
