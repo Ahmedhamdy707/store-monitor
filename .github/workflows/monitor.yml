@@ -1,0 +1,42 @@
+# حط الملف ده في: .github/workflows/monitor.yml
+# وحط store-check.spec.js في جذر نفس الـ repo
+# Secrets المطلوبة (Settings > Secrets and variables > Actions):
+#   SITE_URL      رابط المتجر
+#   TG_TOKEN      توكن بوت تيليجرام (من @BotFather)
+#   TG_CHAT_ID    الـ chat id بتاعك
+#   MONITOR_KEY   كلمة سر طويلة عشوائية، ونفس القيمة تحطها في قاعدة Cloudflare
+
+name: Store monitor
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'   # كل 5 دقايق (أقل حاجة GitHub بيسمح بيها)
+  workflow_dispatch:         # تقدر تشغله يدوي للتجربة
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Playwright
+        run: npm i -D @playwright/test && npx playwright install --with-deps chromium
+
+      - name: Run store check
+        # retries=1 عشان غلطة شبكة عابرة متبعتلكش إنذار كاذب
+        run: npx playwright test store-check.spec.js --retries=1 --reporter=line
+        env:
+          SITE_URL: ${{ secrets.SITE_URL }}
+          MONITOR_KEY: ${{ secrets.MONITOR_KEY }}
+
+      - name: Alert on Telegram
+        if: failure()
+        run: |
+          curl -s "https://api.telegram.org/bot${{ secrets.TG_TOKEN }}/sendMessage" \
+            --data-urlencode "chat_id=${{ secrets.TG_CHAT_ID }}" \
+            --data-urlencode "text=🚨 المتجر فيه مشكلة: تصفح المنتجات أو الإضافة للسلة فشل. التفاصيل: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
