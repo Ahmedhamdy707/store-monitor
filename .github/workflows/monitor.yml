@@ -1,14 +1,11 @@
 # حط الملف ده في: .github/workflows/monitor.yml
-# وحط store-check.spec.js في جذر نفس الـ repo
+# وحط store-check.spec.js و notify.js في جذر نفس الـ repo
 # Secrets المطلوبة (Settings > Secrets and variables > Actions):
 #   TG_TOKEN      توكن بوت تيليجرام (من @BotFather)
 #   TG_CHAT_ID    الـ chat id بتاعك
 # اختياري:
 #   SITE_URL      لو عايز تغير لينك الموقع (للتجربة بس)
 #   MONITOR_KEY   لو اللي ماسك Cloudflare وافق يستثني الفحص بهيدر سري
-#
-# الحالات: شغال ✅ / بطيء 🟠 / واقع 🔴
-# بيبعت رسالة بس لما الحالة تتغير، مش كل 5 دقايق.
 
 name: Store monitor
 
@@ -22,15 +19,18 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # أي خطوة تاخد أكتر من كده بالثواني = الموقع بطيء
-  SLOW_STEP_SECONDS: 15
-  # كام فحص بطيء ورا بعض قبل ما يبعتلك (عشان بطء لحظي ميزعجكش)
-  SLOW_CONFIRM_RUNS: 2
+  # ===== الحدود (بالثواني) - عدّلها هنا لو حسيت إنها حساسة زيادة أو قليلة =====
+  TTFB_WARN: 2.5        # السيرفر ياخد قد إيه لحد ما يبدأ يرد
+  CONTENT_WARN: 8       # لحد ما المحتوى الأساسي (منتجات/بنرات) يظهر
+  LOAD_WARN: 15         # لحد ما الصفحة تحمّل بالكامل
+  BLOCKS_WARN: 20       # لحد ما كل بلوكات الصفحة الرئيسية تكتمل بعد السكرول
+  API_SLOW_WARN: 3      # أي طلب API ياخد أكتر من كده
+  SLOW_CONFIRM_RUNS: 2  # مشاكل الأداء لازم تتكرر كام مرة ورا بعض قبل ما يبعت
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -56,99 +56,14 @@ jobs:
           SITE_URL: ${{ secrets.SITE_URL }}
           MONITOR_KEY: ${{ secrets.MONITOR_KEY }}
 
-      - name: Notify on Telegram (only when status changes)
+      - name: Notify on Telegram (only when something changes)
         if: always() && steps.check.outcome != 'skipped'
+        run: node notify.js
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          CHECK_OUTCOME: ${{ steps.check.outcome }}
+          SITE_URL: ${{ secrets.SITE_URL }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          TOKEN="$(printf '%s' "$TG_TOKEN" | tr -d '[:space:]')"
-          CHAT="$(printf '%s' "$TG_CHAT_ID" | tr -d '[:space:]')"
-          NOW="$(TZ=Asia/Riyadh date '+%Y-%m-%d %H:%M')"
-          LIMIT="${SLOW_STEP_SECONDS:-15}"
-          CONFIRM="${SLOW_CONFIRM_RUNS:-2}"
-
-          mkdir -p state
-          PREV="$(cat state/status 2>/dev/null || echo up)"
-          SINCE="$(cat state/since 2>/dev/null || date +%s)"
-          SINCE_TXT="$(cat state/since_txt 2>/dev/null || echo "$NOW")"
-          SLOW_COUNT="$(cat state/slow_count 2>/dev/null || echo 0)"
-
-          # ---- أوقات الخطوات ----
-          TIMES=""; SLOWEST_SEC=0; SLOWEST_NAME=""
-          if [ -f timings.json ]; then
-            TIMES="$(node -e '
-              const t=require("./timings.json"), L=+process.argv[1];
-              console.log(t.map(x=>`${x.sec>L?"⚠️":"•"} ${x.name}: ${x.sec} ثانية`).join("\n"));
-            ' "$LIMIT")"
-            read SLOWEST_SEC SLOWEST_NAME < <(node -e '
-              const t=require("./timings.json");
-              const m=t.reduce((a,b)=>b.sec>a.sec?b:a,{sec:0,name:"-"});
-              console.log(m.sec, m.name);
-            ')
-          fi
-          echo "أوقات الخطوات:"; echo "$TIMES"
-
-          # ---- الحالة الحالية ----
-          if [ "$CHECK_OUTCOME" = "failure" ]; then
-            CUR=down
-          elif awk "BEGIN{exit !($SLOWEST_SEC > $LIMIT)}"; then
-            CUR=slow
-          else
-            CUR=up
-          fi
-
-          # البطء لازم يتكرر كام مرة ورا بعض قبل ما نعتبره بطء فعلاً
-          if [ "$CUR" = "slow" ] && [ "$PREV" = "up" ]; then
-            SLOW_COUNT=$((SLOW_COUNT + 1))
-            echo "$SLOW_COUNT" > state/slow_count
-            if [ "$SLOW_COUNT" -lt "$CONFIRM" ]; then
-              echo "بطء ($SLOW_COUNT من $CONFIRM)، مستنيين يتأكد قبل ما نبعت."
-              exit 0
-            fi
-          fi
-          [ "$CUR" != "slow" ] && echo 0 > state/slow_count
-
-          echo "الحالة السابقة: $PREV | الحالة الحالية: $CUR"
-          if [ "$CUR" = "$PREV" ]; then
-            echo "الحالة متغيرتش، مش هنبعت حاجة."
-            exit 0
-          fi
-
-          MINS=$(( ( $(date +%s) - SINCE ) / 60 ))
-          TIMES_BLOCK="$(printf '⏱️ وقت كل خطوة (الحد: %s ثانية):\n%s' "$LIMIT" "$TIMES")"
-
-          case "$CUR" in
-            down)
-              if [ -f failure.txt ]; then DETAILS="$(cat failure.txt)"; else DETAILS="🚨 الفحص فشل (مفيش تفاصيل)"; fi
-              MSG="$(printf '🔴 الموقع واقع - السيف غاليري\n🕒 %s\n\n%s\n\n%s\n\nمش هبعتلك تاني لحد ما الحالة تتغير.\n📄 %s' "$NOW" "$DETAILS" "$TIMES_BLOCK" "$RUN_URL")"
-              ;;
-            slow)
-              if [ "$PREV" = "down" ]; then
-                HEAD="🟠 الموقع رجع يفتح بس لسه بطيء"
-              else
-                HEAD="🟠 الموقع بطيء جداً"
-              fi
-              MSG="$(printf '%s - السيف غاليري\n🕒 %s\n\nأبطأ خطوة: %s (%s ثانية)\nالتصفح والإضافة للسلة شغالين، بس الزبون بيستنى كتير.\n\n%s\n\nمش هبعتلك تاني لحد ما الحالة تتغير.\n📄 %s' "$HEAD" "$NOW" "$SLOWEST_NAME" "$SLOWEST_SEC" "$TIMES_BLOCK" "$RUN_URL")"
-              ;;
-            up)
-              if [ "$PREV" = "down" ]; then WAS="واقع"; else WAS="بطيء"; fi
-              MSG="$(printf '✅ الموقع رجع طبيعي - السيف غاليري\n🕒 %s\n\nكان %s لمدة حوالي %s دقيقة (من %s).\nالتصفح والإضافة للسلة شغالين وسرعتهم كويسة.\n\n%s' "$NOW" "$WAS" "$MINS" "$SINCE_TXT" "$TIMES_BLOCK")"
-              ;;
-          esac
-
-          curl -sS -f "https://api.telegram.org/bot${TOKEN}/sendMessage" \
-            --data-urlencode "chat_id=${CHAT}" \
-            --data-urlencode "text=${MSG}" \
-            --data-urlencode "disable_web_page_preview=true" > /dev/null || { echo "فشل الإرسال، هنحاول التشغيل الجاي"; exit 1; }
-
-          # بنحفظ الحالة الجديدة بس لو الرسالة وصلت
-          echo "$CUR" > state/status
-          if [ "$PREV" = "up" ]; then date +%s > state/since; echo "$NOW" > state/since_txt; fi
-          if [ "$CUR" = "up" ]; then rm -f state/since state/since_txt; fi
-          echo "اتبعتت رسالة: $PREV → $CUR"
 
       - name: Prepare status folder
         if: always()
