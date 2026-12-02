@@ -1,7 +1,12 @@
-// بيقرا report.json اللي الفحص كتبه، ويقارنه باللي اتبعت قبل كده، ويبعت على تيليجرام بس لما حاجة تتغير
-// - مشكلة خطيرة جديدة: يبعت فوراً
-// - مشكلة أداء/جودة جديدة: يبعت لو اتكررت SLOW_CONFIRM_RUNS مرات ورا بعض (عشان البطء اللحظي ميزعجكش)
-// - المشاكل اتحلت كلها: يبعت "رجع طبيعي"
+// بيقرا report.json اللي الفحص كتبه ويقرر يبعت إيه على تيليجرام.
+//
+// عشان ميزعجكش برسايل كتير لما الموقع "يتأرجح" (مرة كويس ومرة لأ):
+// - المشكلة متتعتبرش "حقيقية" غير لما تظهر في كذا فحص ورا بعض
+//     الخطيرة 🔴: CRITICAL_CONFIRM_RUNS (افتراضي 2)
+//     السرعة/الشكل 🟠: SLOW_CONFIRM_RUNS (افتراضي 3)
+// - المشكلة متتعتبرش "اتحلت" غير لما تختفي في CLEAR_CONFIRM_RUNS فحص ورا بعض (افتراضي 3)
+// - بيبعت بس لما: تظهر مشكلة حقيقية جديدة، أو كل المشاكل تتحل
+// - الملاحظات (ℹ️) زي أخطاء JavaScript بتظهر في الـ log بس ومش بتبعت تنبيه
 // كمان بيفحص شهادة SSL بتاعة الموقع
 const fs = require('fs');
 const tls = require('tls');
@@ -9,9 +14,11 @@ const tls = require('tls');
 const env = process.env;
 const TOKEN = (env.TG_TOKEN || '').replace(/\s/g, '');
 const CHAT = (env.TG_CHAT_ID || '').replace(/\s/g, '');
-const CONFIRM = Number(env.SLOW_CONFIRM_RUNS || 2);
+const N_CRIT = Number(env.CRITICAL_CONFIRM_RUNS || 2);
+const N_WARN = Number(env.SLOW_CONFIRM_RUNS || 3);
+const N_CLEAR = Number(env.CLEAR_CONFIRM_RUNS || 3);
 const SITE = env.SITE_URL || 'https://alsaifgallery.com/SA_ar';
-const STATE_FILE = 'state/state.json';
+const STATE_FILE = 'state/state2.json';
 
 const nowTxt = () =>
   new Date().toLocaleString('en-GB', { timeZone: 'Asia/Riyadh', hour12: false }).replace(',', '');
@@ -52,90 +59,101 @@ async function send(text) {
   }
 
   // ---- شهادة SSL ----
-  const host = new URL(SITE).hostname;
-  const days = await sslDaysLeft(host);
+  const days = await sslDaysLeft(new URL(SITE).hostname);
   if (days !== null) {
     report.metrics.push({ page: 'شهادة SSL', name: 'باقي على انتهائها', value: days, unit: 'يوم' });
     if (days < 0) report.issues.push({ level: 'critical', key: 'ssl_expired', area: 'الأمان 🔒', text: 'شهادة SSL انتهت! الزباين هيشوفوا تحذير إن الموقع مش آمن' });
     else if (days < 14) report.issues.push({ level: 'warning', key: 'ssl_expiring', area: 'الأمان 🔒', text: `شهادة SSL هتنتهي خلال ${days} يوم` });
   }
 
-  const issues = report.issues;
-  const level = issues.some((i) => i.level === 'critical') ? 'critical' : issues.length ? 'warning' : 'ok';
-  const sig = issues.map((i) => i.key).sort().join('|');
+  const real = report.issues.filter((i) => i.level === 'critical' || i.level === 'warning');
+  const infos = report.issues.filter((i) => i.level === 'info');
+  for (const i of infos) console.log(`ℹ️ ملاحظة (مش بتبعت تنبيه): ${i.text}`);
 
   // ---- الحالة السابقة ----
   fs.mkdirSync('state', { recursive: true });
-  let st = { notifiedSig: '', notifiedIssues: [], since: null, sinceTxt: '', pendingSig: '', pendingCount: 0 };
+  let st = { active: {}, seen: {}, missing: {}, resolvedSinceLast: [], since: null, sinceTxt: '' };
   try { st = { ...st, ...JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) }; } catch {}
   const save = () => fs.writeFileSync(STATE_FILE, JSON.stringify(st, null, 2));
 
-  console.log(`الحالة: ${level} | المشاكل: ${sig || 'مفيش'} | آخر اللي اتبعت: ${st.notifiedSig || 'مفيش'}`);
+  const cur = new Map(real.map((i) => [i.key, i]));
+  const newlyActive = [];
+  const newlyResolved = [];
 
-  if (sig === st.notifiedSig) {
-    st.pendingSig = ''; st.pendingCount = 0; save();
-    console.log('مفيش تغيير عن آخر رسالة، مش هنبعت.');
+  // مشاكل ظاهرة دلوقتي
+  for (const [key, i] of cur) {
+    st.seen[key] = (st.seen[key] || 0) + 1;
+    st.missing[key] = 0;
+    if (st.active[key]) {
+      st.active[key] = { ...st.active[key], text: i.text, level: i.level, area: i.area }; // نحدّث الأرقام
+    } else if (st.seen[key] >= (i.level === 'critical' ? N_CRIT : N_WARN)) {
+      st.active[key] = { text: i.text, level: i.level, area: i.area };
+      newlyActive.push(key);
+    }
+  }
+  // مشاكل اختفت
+  for (const key of Object.keys(st.seen)) {
+    if (cur.has(key)) continue;
+    st.seen[key] = 0;
+    if (st.active[key]) {
+      st.missing[key] = (st.missing[key] || 0) + 1;
+      if (st.missing[key] >= N_CLEAR) {
+        newlyResolved.push(st.active[key].text);
+        delete st.active[key];
+      }
+    }
+  }
+  st.resolvedSinceLast.push(...newlyResolved);
+
+  const activeKeys = Object.keys(st.active);
+  console.log(`ظاهر دلوقتي: ${[...cur.keys()].join('، ') || 'مفيش'}`);
+  console.log(`مشاكل مؤكدة: ${activeKeys.join('، ') || 'مفيش'} | جديد: ${newlyActive.join('، ') || '-'} | اتحل: ${newlyResolved.length}`);
+
+  const allClear = activeKeys.length === 0 && newlyResolved.length > 0;
+  if (!newlyActive.length && !allClear) {
+    save();
+    console.log('مفيش حاجة جديدة تستاهل رسالة.');
     return;
   }
 
-  // المشاكل الخطيرة بتتبعت فوراً، الباقي لازم يتكرر
-  if (level !== 'critical') {
-    if (st.pendingSig === sig) st.pendingCount++;
-    else { st.pendingSig = sig; st.pendingCount = 1; }
-    if (st.pendingCount < CONFIRM) {
-      save();
-      console.log(`تغيير مستني يتأكد (${st.pendingCount} من ${CONFIRM})`);
-      return;
-    }
-  }
-
   // ---- الرسالة ----
-  const prevKeys = new Set(st.notifiedIssues.map((i) => i.key));
-  const curKeys = new Set(issues.map((i) => i.key));
-  const resolved = st.notifiedIssues.filter((i) => !curKeys.has(i.key));
-  const lines = [];
   const now = nowTxt();
-
-  if (level === 'ok') {
+  const lines = [];
+  if (allClear) {
     const mins = st.since ? Math.round((Date.now() - st.since) / 60000) : null;
     lines.push('✅ الموقع رجع طبيعي - السيف غاليري', `🕒 ${now}`, '');
     if (mins !== null) lines.push(`المشاكل فضلت حوالي ${mins} دقيقة (من ${st.sinceTxt}).`, '');
   } else {
-    lines.push(level === 'critical' ? '🔴 مشكلة خطيرة في الموقع - السيف غاليري' : '🟠 الموقع فيه مشاكل - السيف غاليري', `🕒 ${now}`, '');
-    const sorted = [...issues].sort((a, b) => (a.level === b.level ? 0 : a.level === 'critical' ? -1 : 1));
-    for (const i of sorted) {
-      const icon = i.level === 'critical' ? '🔴' : '🟠';
-      const isNew = st.notifiedSig && !prevKeys.has(i.key) ? ' 🆕' : '';
-      lines.push(`${icon} ${i.area}: ${i.text}${isNew}`);
+    const crit = activeKeys.some((k) => st.active[k].level === 'critical');
+    lines.push(crit ? '🔴 مشكلة خطيرة في الموقع - السيف غاليري' : '🟠 الموقع فيه مشاكل - السيف غاليري', `🕒 ${now}`, '');
+    const sorted = activeKeys.sort((a, b) => (st.active[a].level === st.active[b].level ? 0 : st.active[a].level === 'critical' ? -1 : 1));
+    for (const k of sorted) {
+      const i = st.active[k];
+      lines.push(`${i.level === 'critical' ? '🔴' : '🟠'} ${i.area}: ${i.text}${newlyActive.includes(k) ? ' 🆕' : ''}`);
     }
     lines.push('');
   }
-
-  if (resolved.length) {
+  if (st.resolvedSinceLast.length) {
     lines.push('✔️ اتحلت:');
-    for (const i of resolved) lines.push(`• ${i.text}`);
+    for (const t of st.resolvedSinceLast) lines.push(`• ${t}`);
     lines.push('');
   }
-
   if (report.metrics.length) {
-    lines.push('📊 الأرقام:');
+    lines.push('📊 الأرقام دلوقتي:');
     const byPage = {};
     for (const m of report.metrics) (byPage[m.page] = byPage[m.page] || []).push(`${m.name} ${m.value}${m.unit ? ' ' + m.unit : 'ث'}`);
     for (const [p, ms] of Object.entries(byPage)) lines.push(`• ${p}: ${ms.join(' | ')}`);
     lines.push('');
   }
-
-  if (level !== 'ok') lines.push('مش هبعتلك تاني غير لو حاجة اتغيرت.');
+  if (!allClear) lines.push('مش هبعتلك تاني غير لو ظهرت مشكلة جديدة أو كله اتحل.');
   if (env.RUN_URL) lines.push(`📄 ${env.RUN_URL}`);
 
   await send(lines.join('\n'));
 
-  // ---- نحفظ اللي اتبعت ----
-  if (level === 'ok') { st.since = null; st.sinceTxt = ''; }
-  else if (!st.notifiedSig) { st.since = Date.now(); st.sinceTxt = now; }
-  st.notifiedSig = sig;
-  st.notifiedIssues = issues.map(({ key, text }) => ({ key, text }));
-  st.pendingSig = ''; st.pendingCount = 0;
+  // ---- نحفظ ----
+  if (allClear) { st.since = null; st.sinceTxt = ''; }
+  else if (!st.since) { st.since = Date.now(); st.sinceTxt = now; }
+  st.resolvedSinceLast = [];
   save();
   console.log('اتبعتت رسالة.');
 })().catch((e) => {

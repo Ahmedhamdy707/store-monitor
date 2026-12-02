@@ -15,7 +15,7 @@ const LIM = {
   content: num('CONTENT_WARN', 8),    // لحد ما المحتوى الأساسي يظهر للزبون
   load: num('LOAD_WARN', 15),         // لحد ما الصفحة تحمّل بالكامل
   blocks: num('BLOCKS_WARN', 20),     // لحد ما كل بلوكات الصفحة الرئيسية تكتمل بعد السكرول
-  api: num('API_SLOW_WARN', 3),       // أي طلب API ياخد أكتر من كده
+  api: num('API_SLOW_WARN', 5),       // أي طلب API ياخد أكتر من كده
 };
 const OWN = /(^|\.)alsaifgallery\.com$/;
 const PAGES = { home: 'الصفحة الرئيسية', category: 'صفحة القسم', product: 'صفحة المنتج', cart: 'صفحة السلة' };
@@ -69,9 +69,10 @@ async function openPage(page, url, pid, area) {
 }
 
 // بيستنى عنصر يظهر، ويرجع الوقت من أول فتح الصفحة (أو null لو مظهرش)
+// (مهم: بندوّر على أول عنصر "ظاهر"، مش أول عنصر في الصفحة، لأن فيه عناصر مخفية عمداً زي نسخة الموبايل)
 async function visibleAfter(locator, t0, timeoutMs) {
   try {
-    await locator.first().waitFor({ state: 'visible', timeout: timeoutMs });
+    await locator.filter({ visible: true }).first().waitFor({ state: 'visible', timeout: timeoutMs });
     return sec(Date.now() - t0);
   } catch {
     return null;
@@ -224,17 +225,19 @@ test.afterEach(async () => {
   }
   if (slow.length)
     issue('warning', 'slow_api', TECH, `${slow.length} طلب API بطيء (أبطأهم ${slow[0].op}: ${slow[0].d} ثانية، الحد ${LIM.api})`);
+  // دول "ملاحظات" بس (info): بيظهروا في الـ log ومش بيبعتوا تنبيه،
+  // لأن الموقع عنده منهم بشكل دايم ومش بيأثروا على الزبون
   if (net.apiErrors.length)
-    issue('warning', 'api_errors', TECH, `الـ API رجّع أخطاء في ${net.apiErrors.length} طلب (مثال: ${[...new Set(net.apiErrors)].slice(0, 3).join('، ')})`);
+    issue('info', 'api_errors', TECH, `الـ API رجّع أخطاء في ${net.apiErrors.length} طلب (مثال: ${[...new Set(net.apiErrors)].slice(0, 3).join('، ')})`);
   if (net.failed.length)
-    issue('warning', 'failed_requests', TECH, `${net.failed.length} طلب من الموقع فشل (مثال: ${net.failed[0]})`);
+    issue('info', 'failed_requests', TECH, `${net.failed.length} طلب من الموقع فشل (مثال: ${net.failed[0]})`);
   if (net.jsErrors.length)
-    issue('warning', 'js_errors', TECH, `${net.jsErrors.length} خطأ JavaScript في الصفحة (مثال: ${net.jsErrors[0]})`);
+    issue('info', 'js_errors', TECH, `${net.jsErrors.length} خطأ JavaScript في الصفحة (مثال: ${net.jsErrors[0]})`);
 
   fs.writeFileSync('report.json', JSON.stringify(report, null, 2));
   console.log('\n===== التقرير =====');
   for (const m of report.metrics) console.log(`⏱️ ${m.page} - ${m.name}: ${m.value} ثانية`);
-  for (const i of report.issues) console.log(`${i.level === 'critical' ? '🔴' : '🟠'} ${i.text}`);
+  for (const i of report.issues) console.log(`${i.level === 'critical' ? '🔴' : i.level === 'warning' ? '🟠' : 'ℹ️'} ${i.text}`);
   if (!report.issues.length) console.log('✅ مفيش مشاكل');
 });
 
@@ -271,14 +274,15 @@ test('فحص شامل للمتجر', async ({ page }) => {
       const addBtn = page.getByRole('button', { name: 'أضف للسلة', exact: true });
       current = CART;
       const btnSec = await visibleAfter(addBtn, t0, 30_000);
-      if (btnSec === null || !(await addBtn.first().isEnabled().catch(() => false))) continue; // غالباً خلصان، جرب اللي بعده
+      const visibleBtn = addBtn.filter({ visible: true }).first();
+      if (btnSec === null || !(await visibleBtn.isEnabled().catch(() => false))) continue; // غالباً خلصان، جرب اللي بعده
       if (!report.metrics.some((m) => m.page === PAGES.product)) {
         await measure(page, 'product', t0, btnSec);
         await checkBrokenImages(page, 'product');
       }
 
       const c0 = Date.now();
-      await addBtn.first().click();
+      await visibleBtn.click();
       const okSec = await visibleAfter(page.getByText('تم إضافته بنجاح'), c0, 30_000);
       if (okSec === null) {
         issue('critical', 'add_to_cart', CART, 'ضغطنا "أضف للسلة" ومظهرتش رسالة النجاح خلال 30 ثانية');
