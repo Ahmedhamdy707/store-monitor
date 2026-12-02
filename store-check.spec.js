@@ -168,6 +168,13 @@ test.beforeEach(async ({ page }) => {
   net = { serverErrors: [], api: [], apiErrors: [], failed: [], jsErrors: [] };
   current = BROWSE;
 
+  // نافذة "تفضيلات الخصوصية" بتغطي الصفحة كلها وبتمنع الضغط على أي زرار.
+  // أول ما تظهر بنقفلها بزرار Close (من غير ما نوافق على الكوكيز)، زي ما الزبون بيعمل.
+  await page.addLocatorHandler(page.getByText('تفضيلات الخصوصية').first(), async () => {
+    const closeBtn = page.getByRole('dialog').getByRole('button', { name: /close|إغلاق/i }).first();
+    await closeBtn.click({ timeout: 5000 }).catch(() => page.keyboard.press('Escape'));
+  });
+
   // هيدر سري (اختياري) لو اللي ماسك Cloudflare وافق يستثني الفحص
   if (process.env.MONITOR_KEY) {
     await page.route('**/*', (route) => {
@@ -282,7 +289,12 @@ test('فحص شامل للمتجر', async ({ page }) => {
       }
 
       const c0 = Date.now();
-      await visibleBtn.click();
+      try {
+        await visibleBtn.click({ timeout: 20_000 });
+      } catch (e) {
+        issue('critical', 'add_click', CART, `زرار "أضف للسلة" ظاهر بس مش بيتضغط خلال 20 ثانية (غالباً فيه نافذة أو حاجة مغطياه)`);
+        throw new Stop();
+      }
       const okSec = await visibleAfter(page.getByText('تم إضافته بنجاح'), c0, 30_000);
       if (okSec === null) {
         issue('critical', 'add_to_cart', CART, 'ضغطنا "أضف للسلة" ومظهرتش رسالة النجاح خلال 30 ثانية');
